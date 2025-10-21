@@ -306,54 +306,86 @@ class LocalGatewayAuthorizer(object):
 
     def authorize(self, raw_path, lambda_event, lambda_context):
         # type: (str, EventType, LambdaContext) -> LocalAuthPair
-        method = lambda_event['requestContext']['httpMethod']
         route_entry = self._route_for_event(lambda_event)
-        if not route_entry:
+        if route_entry is None or route_entry.authorizer is None:
+            # No authorizer configured, allow the request to proceed
             return lambda_event, lambda_context
+    
         authorizer = route_entry.authorizer
-        if not authorizer:
-            return lambda_event, lambda_context
-        # If authorizer is Cognito then try to parse the JWT and simulate an
-        # APIGateway validated request
-        if isinstance(authorizer, CognitoUserPoolAuthorizer):
-            if "headers" in lambda_event\
-                    and "authorization" in lambda_event["headers"]:
-                token = lambda_event["headers"]["authorization"]
-                claims = self._decode_jwt_payload(token)
-                auth_result = {"context": {"claims": claims},
-                               "principalId": claims["cognito:username"]}
-                lambda_event = self._update_lambda_event(lambda_event,
-                                                         auth_result)
-        if not isinstance(authorizer, ChaliceAuthorizer):
-            # Currently the only supported local authorizer is the
-            # BuiltinAuthConfig type. Anything else we will err on the side of
-            # allowing local testing by simply admiting the request. Otherwise
-            # there is no way for users to test their code in local mode.
-            warnings.warn(
-                '%s is not a supported in local mode. All requests made '
-                'against a route will be authorized to allow local testing.'
-                % authorizer.__class__.__name__
-            )
-            return lambda_event, lambda_context
+    
+        # Build the ARN for this request
+        method = lambda_event['requestContext']['httpMethod']
         arn = self._arn_builder.build_arn(method, raw_path)
-        auth_event = self._prepare_authorizer_event(arn, lambda_event,
-                                                    lambda_context)
-        auth_result = authorizer(auth_event, lambda_context)
-        if auth_result is None:
-            raise InvalidAuthorizerError(
-                {'x-amzn-RequestId': lambda_context.aws_request_id,
-                 'x-amzn-ErrorType': 'AuthorizerConfigurationException'},
-                b'{"message":null}'
-            )
-        authed = self._check_can_invoke_view_function(arn, auth_result)
-        if authed:
-            lambda_event = self._update_lambda_event(lambda_event, auth_result)
-        else:
-            raise ForbiddenError(
-                {'x-amzn-RequestId': lambda_context.aws_request_id,
-                 'x-amzn-ErrorType': 'AccessDeniedException'},
-                (b'{"Message": '
-                 b'"User is not authorized to access this resource"}'))
+    
+        # Handle different types of authorizers
+        if isinstance(authorizer, ChaliceAuthorizer):
+            # Custom authorizer - prepare event and invoke it
+            authorizer_event = self._prepare_authorizer_event(
+                arn, lambda_event, lambda_context)
+        
+            try:
+                auth_response = authorizer.handler(authorizer_event, lambda_context)
+            except Exception:
+                raise InvalidAuthorizerError(
+                    {'x-amzn-RequestId': lambda_context.aws_request_id,
+                     'x-amzn-ErrorType': 'InvalidAuthorizer'})
+        
+            # Validate the auth response structure
+            if not isinstance(auth_response, dict) or 'principalId' not in auth_response:
+                raise InvalidAuthorizerError(
+                    {'x-amzn-RequestId': lambda_context.aws_request_id,
+                     'x-amzn-ErrorType': 'InvalidAuthorizer'})
+        
+            # Check if the policy allows access to this resource
+            if not self._check_can_invoke_view_function(arn, auth_response):
+                raise ForbiddenError(
+                    {'x-amzn-RequestId': lambda_context.aws_request_id,
+                     'x-amzn-ErrorType': 'AccessDenied'},
+                    b'{"message":"User is not authorized to access this resource"}')
+        
+            # Update the lambda event with authorization context
+            lambda_event = self._update_lambda_event(lambda_event, auth_response)
+        
+        elif isinstance(authorizer, CognitoUserPoolAuthorizer):
+            # Cognito User Pool authorizer
+            auth_header = lambda_event.get('headers', {}).get('authorization')
+            if auth_header is None:
+                raise NotAuthorizedError(
+                    {'x-amzn-RequestId': lambda_context.aws_request_id,
+                     'x-amzn-ErrorType': 'UnauthorizedException'},
+                    b'{"message":"Unauthorized"}')
+        
+            # For local development, we'll do basic JWT validation
+            try:
+                # Extract JWT token (remove 'Bearer ' prefix if present)
+                token = auth_header
+                if token.startswith('Bearer '):
+                    token = token[7:]
+            
+                # Decode JWT payload for basic validation
+                payload = self._decode_jwt_payload(token)
+            
+                # Update lambda event with Cognito context
+                lambda_event['requestContext']['authorizer'] = {
+                    'claims': payload
+                }
+            
+            except Exception:
+                raise NotAuthorizedError(
+                    {'x-amzn-RequestId': lambda_context.aws_request_id,
+                     'x-amzn-ErrorType': 'UnauthorizedException'},
+                    b'{"message":"Unauthorized"}')
+    
+        elif isinstance(authorizer, BuiltinAuthConfig):
+            # Built-in AWS IAM authorization
+            # For local development, we'll allow all requests with valid auth headers
+            auth_header = lambda_event.get('headers', {}).get('authorization')
+            if auth_header is None:
+                raise NotAuthorizedError(
+                    {'x-amzn-RequestId': lambda_context.aws_request_id,
+                     'x-amzn-ErrorType': 'UnauthorizedException'},
+                    b'{"message":"Unauthorized"}')
+    
         return lambda_event, lambda_context
 
     def _check_can_invoke_view_function(self, arn, auth_result):
