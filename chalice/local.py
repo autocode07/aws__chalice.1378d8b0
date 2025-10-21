@@ -113,13 +113,6 @@ class ARNMatcher(object):
 
 
 class RouteMatcher(object):
-    def __init__(self, route_urls):
-        # type: (List[str]) -> None
-        # Sorting the route_urls ensures we always check
-        # the concrete routes for a prefix before the
-        # variable/capture parts of the route, e.g
-        # '/foo/bar' before '/foo/{capture}'
-        self.route_urls = sorted(route_urls)
 
     def match_route(self, url):
         # type: (str) -> MatchResult
@@ -155,6 +148,13 @@ class RouteMatcher(object):
                 else:
                     return MatchResult(route_url, captured, query_params)
         raise ValueError("No matching route found for: %s" % url)
+    def __init__(self, route_urls):
+        # type: (List[str]) -> None
+        # Sorting the route_urls ensures we always check
+        # the concrete routes for a prefix before the
+        # variable/capture parts of the route, e.g
+        # '/foo/bar' before '/foo/{capture}'
+        self.route_urls = sorted(route_urls)
 
 
 class LambdaEventConverter(object):
